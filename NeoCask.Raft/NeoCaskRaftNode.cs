@@ -80,6 +80,24 @@ public class NeoCaskRaftNode : IDisposable, IAsyncDisposable
         }
     }
 
+    public long? AppendClientCommand(RaftOperation operation, string key, string value)
+    {
+        lock (_lock)
+        {
+            if (_raftInfo.Role != RaftRole.Leader)
+            {
+                return null;
+            }
+
+            var newIndex = _raftInfo.LogEntries.LastOrDefault()?.LogIndex + 1 ?? 1;
+            var newEntry = new LogEntry(newIndex, _raftInfo.CurrentTerm, operation, key, value);
+
+            _raftInfo.LogEntries.Add(newEntry);
+            DetermineLatestCommit();
+            return newIndex;
+        }
+    }
+
     private async void ElectionTimerCallback(object? _)
     {
         try

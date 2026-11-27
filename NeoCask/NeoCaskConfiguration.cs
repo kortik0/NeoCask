@@ -11,6 +11,6 @@ public readonly struct NeoCaskConfiguration
             throw new ArgumentException("NeoCask configuration max file size is negative");
     }
 
-    public string DirectoryPath { get; }
+    public string DirectoryPath { get; } = string.Empty;
     public long MaxFileSize { get; } = 1 * 1024;
 }

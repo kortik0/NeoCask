@@ -1677,6 +1677,113 @@ public class ReplicateToPeerTests
         }
     }
 
+    public class ClientCommandTests
+    {
+        private static StubTransporter AlwaysSuccess()
+            => new() { OnAppendEntries = (_, req, _) => Task.FromResult(new AppendEntriesResp(req.Term, true)) };
+
+        private static NeoCaskRaftNode Leader(string[] peers, ulong term, params LogEntry[] log)
+        {
+            var node = CreateNode("node1", peers, AlwaysSuccess());
+            node.Info.CurrentTerm = term;
+            node.Info.Role = RaftRole.Leader;
+            node.Info.LeaderId = "node1";
+            node.Info.LogEntries.AddRange(log);
+
+            var next = (log.LastOrDefault()?.LogIndex ?? 0) + 1;
+            foreach (var peer in peers)
+            {
+                node.Info.NextIndex[peer] = next;
+                node.Info.MatchIndex[peer] = 0;
+            }
+
+            return node;
+        }
+
+        [Fact]
+        public void Follower_ReturnsNull_AndLogUnchanged()
+        {
+            var node = Leader(["node2", "node3"], 1);
+            node.Info.Role = RaftRole.Follower;
+
+            var index = node.AppendClientCommand(RaftOperation.Put, "k", "v");
+
+            Assert.Null(index);
+            Assert.Empty(node.Info.LogEntries);
+        }
+
+        [Fact]
+        public void EmptyLog_FirstEntryHasIndexOneAndCurrentTerm()
+        {
+            var node = Leader(["node2", "node3"], 3);
+
+            var index = node.AppendClientCommand(RaftOperation.Put, "k", "v");
+
+            Assert.Equal(1L, index);
+            var entry = Assert.Single(node.Info.LogEntries);
+            Assert.Equal(1L, entry.LogIndex);
+            Assert.Equal(3UL, entry.Term);
+        }
+
+        [Fact]
+        public void ExistingLog_NewEntryContinuesIndexes()
+        {
+            var node = Leader(["node2", "node3"], 2, Entry(1, 1), Entry(2, 1));
+
+            var index = node.AppendClientCommand(RaftOperation.Put, "k", "v");
+
+            Assert.Equal(3L, index);
+            Assert.Equal([1L, 2L, 3L], node.Info.LogEntries.Select(e => e.LogIndex));
+            Assert.Equal(2UL, node.Info.LogEntries[2].Term);
+        }
+
+        [Fact]
+        public void TwoCommands_GetConsecutiveIndexes()
+        {
+            var node = Leader(["node2", "node3"], 1);
+
+            var first = node.AppendClientCommand(RaftOperation.Put, "a", "1");
+            var second = node.AppendClientCommand(RaftOperation.Put, "b", "2");
+
+            Assert.Equal(1L, first);
+            Assert.Equal(2L, second);
+        }
+
+        [Fact]
+        public void SingleNodeCluster_CommitsImmediately()
+        {
+            var node = Leader([], 1);
+
+            var index = node.AppendClientCommand(RaftOperation.Put, "k", "v");
+
+            Assert.Equal(1L, index);
+            Assert.Equal(1L, node.Info.CommitIndex);
+        }
+
+        [Fact]
+        public void ThreeNodeCluster_DoesNotCommitBeforeReplication()
+        {
+            var node = Leader(["node2", "node3"], 1);
+
+            var index = node.AppendClientCommand(RaftOperation.Put, "k", "v");
+
+            Assert.Equal(1L, index);
+            Assert.Equal(0L, node.Info.CommitIndex);
+        }
+
+        [Fact]
+        public async Task ThreeNodeCluster_CommitsAfterOnePeerConfirms()
+        {
+            var node = Leader(["node2", "node3"], 1);
+            node.AppendClientCommand(RaftOperation.Put, "k", "v");
+
+            await node.ReplicateToPeerAsync("node2", CancellationToken.None);
+
+            Assert.Equal(1L, node.Info.MatchIndex["node2"]);
+            Assert.Equal(1L, node.Info.CommitIndex); // лидер + node2 = 2 из 3
+        }
+    }
+
     public class HeartbeatTimerTests
     {
         private static (NeoCaskRaftNode Node, StubTransporter Transport, FakeTimeProvider Time) Create(bool leader)
