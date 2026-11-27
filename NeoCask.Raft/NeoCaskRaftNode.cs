@@ -4,10 +4,16 @@ using NeoCask.Raft.Interfaces;
 
 namespace NeoCask.Raft;
 
+public interface IRaftStateMachine
+{
+    void Apply(LogEntry entry);
+}
+
 public class NeoCaskRaftNode : IDisposable, IAsyncDisposable
 {
     private readonly NeoCaskRaftInfo _raftInfo;
     private readonly INeoCaskRaftTransporter _transporter;
+    private readonly IRaftStateMachine? _stateMachine;
 
     private readonly TimeProvider? _timeProvider;
     private readonly NeoCaskTimerConfiguration? _timerConfiguration;
@@ -23,7 +29,8 @@ public class NeoCaskRaftNode : IDisposable, IAsyncDisposable
     private CancellationTokenSource _cancellationTokenSource;
 
     public NeoCaskRaftNode(NeoCaskRaftClusterConfig clusterConfig, INeoCaskRaftTransporter transporter,
-        TimeProvider? timeProvider = null, NeoCaskTimerConfiguration? timerConfiguration = null)
+        TimeProvider? timeProvider = null, NeoCaskTimerConfiguration? timerConfiguration = null,
+        IRaftStateMachine? stateMachine = null)
     {
         _raftInfo = new NeoCaskRaftInfo()
         {
@@ -43,6 +50,32 @@ public class NeoCaskRaftNode : IDisposable, IAsyncDisposable
             null => new NeoCaskTimerConfiguration(),
             _ => timerConfiguration
         };
+
+        _stateMachine = stateMachine switch
+        {
+            null => null,
+            _ => stateMachine
+        };
+    }
+
+    public void ApplyCommittedEntries()
+    {
+        if (_stateMachine == null) return;
+
+        lock (_lock)
+        {
+            while (_raftInfo.LastApplied < _raftInfo.CommitIndex)
+            {
+                var nextToBeApplied = _raftInfo.FindLogEntry(_raftInfo.LastApplied + 1);
+                if (nextToBeApplied == null)
+                {
+                    break;
+                }
+
+                _stateMachine.Apply(nextToBeApplied);
+                _raftInfo.LastApplied++;
+            }
+        }
     }
 
     public void Start()
@@ -255,6 +288,7 @@ public class NeoCaskRaftNode : IDisposable, IAsyncDisposable
                 _raftInfo.CommitIndex = Math.Min(req.LeaderCommit, lastNewIndex);
             }
 
+            ApplyCommittedEntries();
             return new AppendEntriesResp(_raftInfo.CurrentTerm, true);
         }
     }
@@ -283,6 +317,7 @@ public class NeoCaskRaftNode : IDisposable, IAsyncDisposable
             }
 
             _raftInfo.CommitIndex = currentIndexToCommit;
+            ApplyCommittedEntries();
         }
     }
 

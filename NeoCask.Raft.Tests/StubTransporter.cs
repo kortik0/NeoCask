@@ -1784,6 +1784,157 @@ public class ReplicateToPeerTests
         }
     }
 
+    public class FakeStateMachine : IRaftStateMachine
+    {
+        public List<long> Applied { get; } = [];
+        public Func<LogEntry, bool> ShouldThrow { get; set; } = _ => false;
+
+        public void Apply(LogEntry entry)
+        {
+            if (ShouldThrow(entry)) throw new InvalidOperationException("apply failed");
+            Applied.Add(entry.LogIndex);
+        }
+    }
+
+    public class ApplyCommittedTests
+    {
+        private static NeoCaskRaftNode Create(FakeStateMachine sm, string[] peers, params LogEntry[] log)
+        {
+            var transport = new StubTransporter
+            {
+                OnAppendEntries = (_, req, _) => Task.FromResult(new AppendEntriesResp(req.Term, true))
+            };
+            var node = new NeoCaskRaftNode(new NeoCaskRaftClusterConfig("node1", peers), transport, stateMachine: sm);
+            node.Info.LogEntries.AddRange(log);
+            return node;
+        }
+
+        [Fact]
+        public void NothingCommitted_NothingApplied()
+        {
+            var sm = new FakeStateMachine();
+            var node = Create(sm, ["node2", "node3"], Entry(1, 1), Entry(2, 1));
+
+            node.ApplyCommittedEntries();
+
+            Assert.Empty(sm.Applied);
+            Assert.Equal(0L, node.Info.LastApplied);
+        }
+
+        [Fact]
+        public void AppliesCommittedEntriesInOrder_UpToCommitIndex()
+        {
+            var sm = new FakeStateMachine();
+            var node = Create(sm, ["node2", "node3"], Entry(1, 1), Entry(2, 1), Entry(3, 1));
+            node.Info.CommitIndex = 2;
+
+            node.ApplyCommittedEntries();
+
+            Assert.Equal([1L, 2L], sm.Applied);
+            Assert.Equal(2L, node.Info.LastApplied);
+        }
+
+        [Fact]
+        public void CalledTwice_DoesNotApplyTwice()
+        {
+            var sm = new FakeStateMachine();
+            var node = Create(sm, ["node2", "node3"], Entry(1, 1), Entry(2, 1));
+            node.Info.CommitIndex = 2;
+
+            node.ApplyCommittedEntries();
+            node.ApplyCommittedEntries();
+
+            Assert.Equal([1L, 2L], sm.Applied);
+        }
+
+        [Fact]
+        public void CommitIndexGrows_AppliesOnlyNewEntries()
+        {
+            var sm = new FakeStateMachine();
+            var node = Create(sm, ["node2", "node3"], Entry(1, 1), Entry(2, 1), Entry(3, 1));
+            node.Info.CommitIndex = 1;
+            node.ApplyCommittedEntries();
+
+            node.Info.CommitIndex = 3;
+            node.ApplyCommittedEntries();
+
+            Assert.Equal([1L, 2L, 3L], sm.Applied);
+        }
+
+        [Fact]
+        public void ApplyFails_LastAppliedNotAdvanced_AndRetried()
+        {
+            var sm = new FakeStateMachine { ShouldThrow = e => e.LogIndex == 2 };
+            var node = Create(sm, ["node2", "node3"], Entry(1, 1), Entry(2, 1), Entry(3, 1));
+            node.Info.CommitIndex = 3;
+
+            Assert.ThrowsAny<Exception>(() => node.ApplyCommittedEntries());
+            Assert.Equal(1L, node.Info.LastApplied);
+
+            sm.ShouldThrow = _ => false;
+            node.ApplyCommittedEntries();
+
+            Assert.Equal([1L, 2L, 3L], sm.Applied);
+            Assert.Equal(3L, node.Info.LastApplied);
+        }
+
+        [Fact]
+        public void NoStateMachine_DoesNotThrow()
+        {
+            var node = CreateNode("node1", ["node2", "node3"], new StubTransporter());
+            node.Info.LogEntries.Add(Entry(1, 1));
+            node.Info.CommitIndex = 1;
+
+            node.ApplyCommittedEntries();
+
+            Assert.Equal(0L, node.Info.LastApplied);
+        }
+
+        [Fact]
+        public void Follower_AppliesAfterLeaderCommitArrives()
+        {
+            var sm = new FakeStateMachine();
+            var node = Create(sm, ["node2", "node3"]);
+            var req = new AppendEntriesReq(1, "node2", 0, 0, [Entry(1, 1), Entry(2, 1)], 2);
+
+            node.HandleAppendEntries(req);
+
+            Assert.Equal([1L, 2L], sm.Applied);
+        }
+
+        [Fact]
+        public void SingleNodeLeader_AppliesClientCommandImmediately()
+        {
+            var sm = new FakeStateMachine();
+            var node = Create(sm, []);
+            node.Info.CurrentTerm = 1;
+            node.Info.Role = RaftRole.Leader;
+
+            node.AppendClientCommand(RaftOperation.Put, "k", "v");
+
+            Assert.Equal([1L], sm.Applied);
+        }
+
+        [Fact]
+        public async Task Leader_AppliesAfterMajorityConfirms()
+        {
+            var sm = new FakeStateMachine();
+            var node = Create(sm, ["node2", "node3"]);
+            node.Info.CurrentTerm = 1;
+            node.Info.Role = RaftRole.Leader;
+            node.Info.NextIndex["node2"] = 1;
+            node.Info.NextIndex["node3"] = 1;
+            node.Info.MatchIndex["node2"] = 0;
+            node.Info.MatchIndex["node3"] = 0;
+            node.AppendClientCommand(RaftOperation.Put, "k", "v");
+            Assert.Empty(sm.Applied);
+
+            await node.ReplicateToPeerAsync("node2", CancellationToken.None);
+
+            Assert.Equal([1L], sm.Applied);
+        }
+    }
+
     public class HeartbeatTimerTests
     {
         private static (NeoCaskRaftNode Node, StubTransporter Transport, FakeTimeProvider Time) Create(bool leader)
