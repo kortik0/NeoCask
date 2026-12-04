@@ -3,5 +3,6 @@
 public enum RaftOperation
 {
     Put,
-    Delete
+    Delete,
+    Get
 }

@@ -4,6 +4,7 @@ using NeoCask.Raft.DTO;
 using NeoCask.Raft.Enums;
 using NeoCask.Raft.Interfaces;
 using static NeoCask.Raft.Tests.TestHelpers;
+using Store = NeoCask.NeoCask;
 
 namespace NeoCask.Raft.Tests;
 
@@ -2021,5 +2022,142 @@ public class ReplicateToPeerTests
             Assert.Equal(1UL, node.Info.CurrentTerm);
             Assert.Equal(RaftRole.Leader, node.Info.Role);
         }
+    }
+}
+
+public class NeoCaskStateMachineTests : IDisposable
+{
+    private readonly string _directory =
+        Path.Combine(Path.GetTempPath(), "neocask-sm-" + Guid.NewGuid());
+
+    private readonly List<Store> _stores = [];
+
+    public NeoCaskStateMachineTests()
+    {
+        Directory.CreateDirectory(_directory);
+    }
+
+    public void Dispose()
+    {
+        foreach (var store in _stores) store.Dispose();
+        Directory.Delete(_directory, true);
+    }
+
+    private Store OpenStore()
+    {
+        var store = new Store(_directory);
+        _stores.Add(store);
+        return store;
+    }
+
+    private static LogEntry PutEntry(long index, string key, string value) =>
+        new(index, 1, RaftOperation.Put, key, value);
+
+    private static LogEntry DeleteEntry(long index, string key) =>
+        new(index, 1, RaftOperation.Delete, key, string.Empty);
+
+    [Fact]
+    public void Put_WritesValueToStore()
+    {
+        var store = OpenStore();
+        var sm = new NeoCaskStateMachine(store);
+
+        sm.Apply(PutEntry(1, "k", "v"));
+
+        Assert.Equal("k:v", store.Get("k"));
+    }
+
+    [Fact]
+    public void Delete_RemovesKeyFromStore()
+    {
+        var store = OpenStore();
+        var sm = new NeoCaskStateMachine(store);
+        sm.Apply(PutEntry(1, "k", "v"));
+
+        sm.Apply(DeleteEntry(2, "k"));
+
+        Assert.Throws<KeyNotFoundException>(() => store.Get("k"));
+    }
+
+    [Fact]
+    public void PutTwice_SameEntry_ResultIsSame()
+    {
+        var store = OpenStore();
+        var sm = new NeoCaskStateMachine(store);
+        var entry = PutEntry(1, "k", "v");
+
+        sm.Apply(entry);
+        sm.Apply(entry);
+
+        Assert.Equal("k:v", store.Get("k"));
+    }
+
+    [Fact]
+    public void PutThenDelete_KeyIsAbsent()
+    {
+        var store = OpenStore();
+        var sm = new NeoCaskStateMachine(store);
+
+        sm.Apply(PutEntry(1, "k", "v1"));
+        sm.Apply(PutEntry(2, "k", "v2"));
+        sm.Apply(DeleteEntry(3, "k"));
+
+        Assert.Throws<KeyNotFoundException>(() => store.Get("k"));
+    }
+
+    [Fact]
+    public void DeleteThenPut_KeyHasLastValue()
+    {
+        var store = OpenStore();
+        var sm = new NeoCaskStateMachine(store);
+
+        sm.Apply(PutEntry(1, "k", "v1"));
+        sm.Apply(DeleteEntry(2, "k"));
+        sm.Apply(PutEntry(3, "k", "v2"));
+
+        Assert.Equal("k:v2", store.Get("k"));
+    }
+
+    [Fact]
+    public void UnknownOperation_Throws()
+    {
+        var sm = new NeoCaskStateMachine(OpenStore());
+        var entry = new LogEntry(1, 1, (RaftOperation)99, "k", "v");
+
+        Assert.Throws<InvalidOperationException>(() => sm.Apply(entry));
+    }
+
+    [Fact]
+    public void DeleteMissingKey_DoesNotThrow()
+    {
+        var store = OpenStore();
+        var sm = new NeoCaskStateMachine(store);
+
+        var ex = Record.Exception(() => sm.Apply(DeleteEntry(1, "never-existed")));
+
+        Assert.Null(ex);
+    }
+
+    [Fact]
+    public void ReplayAfterRestart_DoesNotThrow_AndStateIsSame()
+    {
+        var first = OpenStore();
+        var sm1 = new NeoCaskStateMachine(first);
+        sm1.Apply(PutEntry(1, "k", "v"));
+        sm1.Apply(DeleteEntry(2, "k"));
+        first.Dispose();
+
+        // перезапуск: LastApplied снова 0, журнал применяется с начала
+        var second = OpenStore();
+        var sm2 = new NeoCaskStateMachine(second);
+
+        var ex = Record.Exception(() =>
+        {
+            sm2.Apply(PutEntry(1, "k", "v"));
+            sm2.Apply(DeleteEntry(2, "k"));
+        });
+
+        Assert.Null(ex);
+        Assert.Throws<KeyNotFoundException>(() => second.Get("k"));
     }
 }

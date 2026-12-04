@@ -9,6 +9,36 @@ public interface IRaftStateMachine
     void Apply(LogEntry entry);
 }
 
+public class NeoCaskStateMachine(IKeyValueStore store) : IRaftStateMachine
+{
+    private readonly IKeyValueStore _store = store;
+
+    public void Apply(LogEntry entry)
+    {
+        switch (entry.Operation)
+        {
+            case RaftOperation.Put:
+                _store.Put(entry.Key, entry.Value);
+                break;
+            case RaftOperation.Delete:
+                try
+                {
+                    _store.Delete(entry.Key);
+                }
+                catch (KeyNotFoundException)
+                {
+                }
+
+                break;
+            case RaftOperation.Get:
+                _store.Get(entry.Key);
+                break;
+            default:
+                throw new InvalidOperationException();
+        }
+    }
+}
+
 public class NeoCaskRaftNode : IDisposable, IAsyncDisposable
 {
     private readonly NeoCaskRaftInfo _raftInfo;

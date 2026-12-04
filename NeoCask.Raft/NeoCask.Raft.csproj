@@ -8,4 +8,7 @@
     <ItemGroup>
         <InternalsVisibleTo Include="NeoCask.Raft.Tests"/>
     </ItemGroup>
+    <ItemGroup>
+      <ProjectReference Include="..\NeoCask\NeoCask.csproj" />
+    </ItemGroup>
 </Project>
